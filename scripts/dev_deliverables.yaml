@@ -1,0 +1,87 @@
+# deliverable container paths per dev task (from google-official/eval/dev_set.yaml; runner-only)
+backfeed-energization-reply:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+cooling-water-flush-plan:
+- /filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip
+data-center-site-model:
+- /app/files/frontier__DCBim__p6_002/submission/model.ifc
+data-hall-device-takeoff:
+- /filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/output/submission.zip
+data-hall-mep-routing:
+- /app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py
+data-hall-mep-routing-offset:
+- /app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py
+division-26-specifications:
+- /filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip
+emergency-spillway-check:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+engineers-estimate-check:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+eor-review-corrections:
+- /filesystem/dc_structural__eor_revision__blind/output/submission.zip
+- /filesystem/filesystem/dc_structural__eor_revision__blind/output/submission.zip
+fill-compaction-acceptance:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+fire-solve-convergence:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+fire-test-validation-memo:
+- /app/files/
+footing-settlement-verification:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+foundation-strategy:
+- /filesystem/dc_structural__foundation_strategy__blind/output/submission.zip
+- /filesystem/filesystem/dc_structural__foundation_strategy__blind/output/submission.zip
+frame-extension-method:
+- /filesystem/field_eng__constructability_4d__blind/output/submission.zip
+- /filesystem/filesystem/field_eng__constructability_4d__blind/output/submission.zip
+heat-rejection-life-cycle-cost:
+- /filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip
+landscape-sheet-revision:
+- /app/files/
+les-mesh-resolution:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+lv-cable-sizing:
+- /filesystem/electrical__lv_cable_sizing__blind/output/submission.zip
+- /filesystem/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip
+mv-conveyance-study:
+- /filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip
+permission-to-operate-memo:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+pre-application-capacity-response:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+roof-deck-design:
+- /filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip
+seismic-diaphragm-shear:
+- /filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip
+shoring-design-verification:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+solar-supplemental-review:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+solar-witness-test-package:
+- /filesystem/
+- /app/output/
+- /app/tools/.apps_data/
+wind-diaphragm-shear:
+- /filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip

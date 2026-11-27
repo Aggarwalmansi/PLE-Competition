@@ -1,0 +1,267 @@
+"""R002 night batch: baseline harnesses x model families x 8 representative dev tasks.
+
+- Time guard: no new agent trial after AGENT_STOP_H; judge grading stops at GUARD_H.
+- Every finished trial is appended to /kaggle/working/out/results.jsonl and
+  summary.json is rewritten, so a cut-off run still leaves usable results.
+- checks tasks are graded right away; judge tasks (rubric, checks-judge) are graded
+  at the end by one neutral local judge (deliverable snapshots kept in /kaggle/tmp).
+- DRY_RUN=1 runs the whole control flow with stubs in about a minute (no GPU, no data).
+"""
+
+import asyncio
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench import kenv, minieval  # noqa: E402
+
+DRY = os.environ.get("DRY_RUN") == "1"
+T0 = time.time()
+AGENT_STOP_H = float(os.environ.get("AGENT_STOP_H", "9.5"))
+GUARD_H = float(os.environ.get("GUARD_H", "10.5"))
+AGENT_SEC = int(os.environ.get("AGENT_SEC", "1500"))       # dev budget per task (official: 6 h)
+SRC = Path(__file__).resolve().parents[1]
+OUT = kenv.OUT
+OUT.mkdir(parents=True, exist_ok=True)
+(OUT / "logs").mkdir(exist_ok=True)
+SNAP = kenv.TMP / "snapshots"
+
+# 8 representative non-world tasks: 4 disciplines x {checks, checks-judge, rubric}
+TASKS = {
+    "wind-diaphragm-shear": "checks", "roof-deck-design": "checks",
+    "mv-conveyance-study": "checks", "heat-rejection-life-cycle-cost": "checks",
+    "data-center-site-model": "checks", "lv-cable-sizing": "checks-judge",
+    "foundation-strategy": "checks-judge", "fire-test-validation-memo": "rubric",
+}
+DELIV = {}  # filled from dev_set.yaml content below (paths only)
+MODELS = {"gemma": ("gemma4:26b", "google-cloud/gemma-4-26b"),
+          "gptoss": ("gpt-oss:20b", "google-cloud/gpt-oss-120b")}
+# priority order: if time runs out, the most informative configs are done first
+CONFIGS = [("gemma", "custom-openai"), ("gptoss", "custom-openai"),
+           ("gemma", "plan-verify"), ("gptoss", "plan-verify")]
+JUDGES = ["qwen3:30b", "gpt-oss:20b"]
+HARNESS_ENV = {"REASONING_EFFORT": "high", "MAX_OUTPUT_TOKENS": "8000", "COMPACT_AT_TOKENS": "24000"}
+
+state = {"run": "R002", "started": time.strftime("%Y-%m-%d %H:%M:%S"), "trials": [], "notes": []}
+
+
+def hours() -> float:
+  return (time.time() - T0) / 3600
+
+
+def record(rec: dict) -> None:
+  rec["elapsed_h"] = round(hours(), 3)
+  with (OUT / "results.jsonl").open("a") as f:
+    f.write(json.dumps(rec, default=str) + "\n")
+  state["trials"].append({k: rec.get(k) for k in
+                          ("config", "task", "grading", "status", "score", "wall_sec",
+                           "input_tokens", "output_tokens", "model_calls", "n_exec", "phase")})
+  write_summary()
+
+
+def write_summary() -> None:
+  state["elapsed_h"] = round(hours(), 3)
+  by: dict = {}
+  for t in state["trials"]:
+    if t.get("score") is not None:
+      by.setdefault(t["config"], []).append(t["score"])
+  state["mean_by_config"] = {k: round(sum(v) / len(v), 4) for k, v in by.items()}
+  (OUT / "summary.json").write_text(json.dumps(state, indent=1, default=str))
+
+
+# ------------------------------------------------------------------ stubs for DRY_RUN
+if DRY:
+  class _FakeEnv:
+    def __init__(self, d, log):
+      self.instruction, self.workdir, self.reward_scale, self.has_compose = "dry", "/tmp", 1.0, False
+    def setup(self): return {"run_ok": 1}
+    def write_final(self, *a): pass
+    def snapshot(self, *a): pass
+    def restore(self, *a): pass
+    def grade(self, judge_env, timeout=0): return {"score": 0.5, "test_exit": 0}
+
+  class _FakeEval:
+    def __init__(self, spec, transcript=None): self.spec = spec
+    async def run(self, url):
+      return minieval.TrialResult(task_id=self.spec.task_id, status="done", wall_sec=0.1)
+
+  TaskEnvCls = _FakeEnv
+  EvalCls = _FakeEval
+else:
+  from bench.tasks import TaskEnv as TaskEnvCls  # noqa: E402
+  EvalCls = minieval.Evaluator
+
+
+def load_model(tag: str) -> bool:
+  if DRY:
+    return True
+  kenv.ollama_unload_all()
+  if not kenv.ollama_pull(tag):
+    return False
+  try:  # warm-up (first load can take minutes)
+    kenv.chat(tag, [{"role": "user", "content": "Say OK."}], max_tokens=200, timeout=1200)
+    return True
+  except Exception as e:  # noqa: BLE001
+    state["notes"].append(f"warmup {tag}: {e!r}"[:300])
+    return False
+
+
+async def trial(task: str, grading: str, fam: str, harness: str, root: Path) -> dict:
+  tag, api = MODELS[fam]
+  cfg = f"{harness}|{fam}"
+  tid = f"{cfg}|{task}".replace("|", "__").replace(":", "_")
+  rec = {"config": cfg, "task": task, "grading": grading, "model": tag, "harness": harness,
+         "phase": "agent"}
+  env = TaskEnvCls(root / "tasks" / task, OUT / "logs" / f"{tid}.env.log")
+  if env.has_compose:
+    rec.update(status="skipped_compose")
+    return rec
+  t = time.time()
+  rec["setup"] = env.setup()
+  rec["setup_sec"] = round(time.time() - t, 1)
+  src = SRC / "baselines" / harness
+  py = kenv.harness_venv(src) if not DRY else Path(sys.executable)
+  port = 18100 + len(state["trials"]) % 800
+  proc = None
+  if not DRY:
+    proc = minieval.start_harness(f"{py} {{src}}/serve.py", src, port, kenv.model_env(tag, api),
+                                  HARNESS_ENV, OUT / "logs" / f"{tid}.serve.log")
+  try:
+    if not DRY and not await minieval.wait_port(port, 120):
+      rec["status"] = "no_listen"
+      return rec
+    spec = minieval.TaskSpec(task_id=task, instruction=env.instruction, workdir=env.workdir,
+                             timeout_sec=AGENT_SEC, env=getattr(env, "env", {}))
+    res = await EvalCls(spec, OUT / "logs" / f"{tid}.jsonl").run(f"ws://127.0.0.1:{port}")
+    rec.update({k: v for k, v in res.__dict__.items() if k != "logs_tail"})
+    rec["final_message"] = (res.final_message or "")[:3000]
+  finally:
+    if proc:
+      minieval.stop(proc)
+    if not DRY:  # stop stray processes the agent started
+      kenv.sh("pkill -f PLE_MINIEVAL_CHILD >/dev/null 2>&1; true", quiet=True)
+  env.write_final(rec.get("final_message", ""), harness)
+  if grading == "checks":
+    try:
+      rec.update(env.grade({}))
+    except Exception as e:  # noqa: BLE001
+      rec["grade_error"] = repr(e)[:500]
+  else:
+    snap = SNAP / f"{tid}.tgz"
+    env.snapshot(DELIV.get(task, ["/app/", "/filesystem/"]), snap)
+    rec["snapshot"] = str(snap)
+    rec["score"] = None
+    rec["pending_judge"] = True
+  return rec
+
+
+def main() -> None:
+  # ---------------------------------------------------------------- data
+  if DRY:
+    root = kenv.TMP / "dry"
+  else:
+    tok = kenv.secret("HF_TOKEN")
+    if not tok:
+      try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+        UserSecretsClient().get_secret("HF_TOKEN")
+      except Exception as e:  # noqa: BLE001
+        state["notes"].append(f"HF_TOKEN unavailable: {type(e).__name__}")
+      state["fatal"] = "HF_TOKEN secret not available: attach it in the notebook's Add-ons > Secrets"
+      write_summary()
+      print(state["fatal"])
+      return
+    t = time.time()
+    root = kenv.download_dataset()
+    state["download_sec"] = round(time.time() - t, 1)
+    kenv.sh(f"du -sh {root} {root}/* | tail -8")
+    # structural summary of all tasks for RECON (no instructions/rubrics/answers)
+    sys.argv = ["x"]
+    try:
+      import runpy
+      runpy.run_path(str(SRC / "scripts" / "dataset_structure.py"),
+                     init_globals={"ROOT": root, "OUT": OUT}, run_name="__main__")
+    except Exception as e:  # noqa: BLE001
+      state["notes"].append(f"structure summary failed: {e!r}"[:300])
+    try:
+      import yaml  # type: ignore
+      ds = yaml.safe_load((SRC / "scripts" / "dev_deliverables.yaml").read_text())
+      DELIV.update(ds)
+    except Exception as e:  # noqa: BLE001
+      state["notes"].append(f"deliverables: {e!r}"[:200])
+    kenv.ollama_install(ctx=32768, parallel=2)
+  write_summary()
+
+  pending: list[dict] = []
+  loaded = None
+  for fam, harness in CONFIGS:
+    if hours() > AGENT_STOP_H:
+      break
+    tag = MODELS[fam][0]
+    if loaded != tag:
+      t = time.time()
+      if not load_model(tag):
+        state["notes"].append(f"model {tag} failed to load")
+        continue
+      loaded = tag
+      state.setdefault("load_sec", {})[tag] = round(time.time() - t, 1)
+    for task, grading in TASKS.items():
+      if hours() > AGENT_STOP_H:
+        state["notes"].append(f"time guard: stopped agent trials at {hours():.2f} h")
+        break
+      try:
+        rec = asyncio.run(trial(task, grading, fam, harness, root))
+      except Exception as e:  # noqa: BLE001
+        rec = {"config": f"{harness}|{fam}", "task": task, "grading": grading,
+               "status": "runner_error", "error": traceback.format_exc()[-1500:]}
+      if rec.get("pending_judge"):
+        pending.append(rec)
+      record(rec)
+      print(f"[{hours():.2f}h] {rec.get('config')} {task}: {rec.get('status')} score={rec.get('score')}",
+            flush=True)
+
+  # ---------------------------------------------------------------- judge pass
+  judge = None
+  if pending and hours() < GUARD_H:
+    for j in JUDGES:
+      if load_model(j):
+        judge = j
+        break
+  state["judge_model"] = judge
+  jenv = {"JUDGE_BASE_URL": kenv.OLLAMA + "/v1", "JUDGE_API_KEY": "local", "JUDGE_MODEL": judge or ""}
+  for rec in pending:
+    if judge is None or hours() > GUARD_H:
+      state["notes"].append(f"judge pass stopped at {hours():.2f} h; {rec['task']} ungraded")
+      continue
+    tid = Path(rec["snapshot"]).stem
+    env = TaskEnvCls(root / "tasks" / rec["task"], OUT / "logs" / f"{tid}.grade.log")
+    try:
+      env.setup()
+      env.restore(Path(rec["snapshot"]))
+      env.write_final(rec.get("final_message", ""), rec["harness"])
+      g = env.grade(jenv)
+    except Exception as e:  # noqa: BLE001
+      g = {"grade_error": repr(e)[:500]}
+    out = {**{k: rec[k] for k in ("config", "task", "grading", "model", "harness")}, **g,
+           "phase": "judge", "judge_model": judge, "status": rec.get("status"),
+           "wall_sec": rec.get("wall_sec"), "input_tokens": rec.get("input_tokens"),
+           "output_tokens": rec.get("output_tokens"), "model_calls": rec.get("model_calls"),
+           "n_exec": rec.get("n_exec")}
+    record(out)
+    print(f"[{hours():.2f}h] judge {out['config']} {out['task']}: score={out.get('score')}", flush=True)
+  state["finished"] = True
+  write_summary()
+
+
+if __name__ == "__main__":
+  try:
+    main()
+  except Exception:  # noqa: BLE001
+    state["fatal"] = traceback.format_exc()[-3000:]
+    write_summary()
+    raise
+  print("R002 DONE", json.dumps(state.get("mean_by_config")), f"{hours():.2f} h")
