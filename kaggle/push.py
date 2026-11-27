@@ -45,6 +45,7 @@ def main():
            "print(os.listdir('/kaggle/tmp/src'))\n")
   cell2 = ("import subprocess, sys, os\n"
            "env = dict(os.environ)\n"
+           "print('secrets token env present:', bool(os.environ.get('KAGGLE_USER_SECRETS_TOKEN')))\n"
            "try:\n"
            "    from kaggle_secrets import UserSecretsClient\n"
            "    env['HF_TOKEN'] = UserSecretsClient().get_secret('HF_TOKEN')\n"
