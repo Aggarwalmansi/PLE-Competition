@@ -43,8 +43,15 @@ def main():
            f"blob = '{blob}'\n"
            "tarfile.open(fileobj=io.BytesIO(base64.b64decode(blob)), mode='r:gz').extractall('/kaggle/tmp/src')\n"
            "print(os.listdir('/kaggle/tmp/src'))\n")
-  cell2 = ("import subprocess, sys\n"
-           f"r = subprocess.run([sys.executable, '-u', '/kaggle/tmp/src/{job.as_posix()}'], cwd='/kaggle/tmp/src')\n"
+  cell2 = ("import subprocess, sys, os\n"
+           "env = dict(os.environ)\n"
+           "try:\n"
+           "    from kaggle_secrets import UserSecretsClient\n"
+           "    env['HF_TOKEN'] = UserSecretsClient().get_secret('HF_TOKEN')\n"
+           "    print('HF_TOKEN read in kernel: True')\n"
+           "except Exception as e:\n"
+           "    print('HF_TOKEN read in kernel failed:', type(e).__name__)\n"
+           f"r = subprocess.run([sys.executable, '-u', '/kaggle/tmp/src/{job.as_posix()}'], cwd='/kaggle/tmp/src', env=env)\n"
            "print('JOB EXIT', r.returncode)\n")
   nb = {"cells": [{"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
                    "source": c} for c in (cell1, cell2)],
