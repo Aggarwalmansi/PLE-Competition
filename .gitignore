@@ -1,0 +1,10 @@
+# dataset and run outputs never committed
+ple-data/
+data/
+runs/
+kout/
+.kbuild/
+*.env
+.venv/
+__pycache__/
+.DS_Store
