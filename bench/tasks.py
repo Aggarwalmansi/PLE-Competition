@@ -21,6 +21,8 @@ import time
 import tomllib
 from pathlib import Path
 
+from bench.slots import Slot
+
 ALWAYS_WIPE = ["/app", "/filesystem", "/logs", "/tests", "/solution", "/output"]
 
 
@@ -67,7 +69,9 @@ def _merge(lines: list[str]) -> list[str]:
 
 
 class TaskEnv:
-  def __init__(self, task_dir: Path, log: Path):
+  def __init__(self, task_dir: Path, log: Path, slot: Slot | None = None):
+    self.slot = slot or Slot(None, Path('/'))
+    self.H = self.slot.host
     self.dir = Path(task_dir)
     self.log = log
     self.env: dict[str, str] = {}
@@ -101,7 +105,7 @@ class TaskEnv:
         env.pop(k)
     t = time.time()
     try:
-      p = subprocess.run(["bash", "-c", cmd], cwd=cwd or "/", env=env, capture_output=True,
+      p = subprocess.run(self.slot.argv(cmd, cwd or "/"), env=env, capture_output=True,
                          text=True, timeout=timeout)
       code, out = p.returncode, (p.stdout + p.stderr)
     except subprocess.TimeoutExpired:
@@ -110,6 +114,9 @@ class TaskEnv:
     return code
 
   def wipe(self) -> None:
+    if self.slot.isolated:
+      self.slot.reset()
+      return
     for p in ALWAYS_WIPE + sorted(self.created):
       if p in ("/", "/usr", "/etc", "/root", "/tmp", "/kaggle", "/opt", "/var", "/home", "/bin", "/lib"):
         continue
@@ -121,6 +128,8 @@ class TaskEnv:
       return
     *srcs, dst = args
     dst = self._abs(self._expand(dst))
+    cdst = dst
+    dst = self.H(dst) + ('/' if cdst.endswith('/') else '')
     many = len(srcs) > 1 or any(ch in s for s in srcs for ch in "*?")
     for s in srcs:
       matches = glob.glob(str(ctx / self._expand(s))) or []
@@ -136,7 +145,7 @@ class TaskEnv:
               tf.extractall(dst)
           else:
             shutil.copy2(mp, target)
-    top = "/" + dst.strip("/").split("/")[0]
+    top = "/" + cdst.strip("/").split("/")[0]
     self.created.add(top)
 
   def _expand(self, s: str) -> str:
@@ -168,7 +177,7 @@ class TaskEnv:
           self.env[k] = self._expand(v.strip())
       elif kw == "WORKDIR":
         self.workdir = self._abs(self._expand(rest.strip()))
-        os.makedirs(self.workdir, exist_ok=True)
+        os.makedirs(self.H(self.workdir), exist_ok=True)
         self.created.add("/" + self.workdir.strip("/").split("/")[0])
       elif kw in ("COPY", "ADD"):
         try:
@@ -194,7 +203,7 @@ class TaskEnv:
             cmd = "\n".join(body.splitlines()[1:-1])
           else:                                # RUN cat <<EOF > f ... -> bash handles it
             cmd = body
-        code = self.sh(cmd, cwd=self.workdir if os.path.isdir(self.workdir) else "/")
+        code = self.sh(cmd, cwd=self.workdir if os.path.isdir(self.H(self.workdir)) else "/")
         stats["run_ok" if code == 0 else "run_fail"] += 1
       elif kw == "USER":
         stats["skipped"].append(line[:100])  # everything runs as root here
@@ -203,11 +212,11 @@ class TaskEnv:
 
   def setup(self) -> dict:
     self.wipe()
-    os.makedirs("/logs/agent", exist_ok=True)
-    os.makedirs("/logs/verifier", exist_ok=True)
+    os.makedirs(self.H("/logs/agent"), exist_ok=True)
+    os.makedirs(self.H("/logs/verifier"), exist_ok=True)
     e = self.dir / "environment"
     st = self.replay(e / "Dockerfile", e)
-    os.makedirs(self.workdir, exist_ok=True)
+    os.makedirs(self.H(self.workdir), exist_ok=True)
     return st
 
   # ------------------------------------------------------------------ grading
@@ -215,30 +224,30 @@ class TaskEnv:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(dest, "w:gz") as tf:
       for d in deliverables:
-        if os.path.exists(d.rstrip("/")):
-          tf.add(d.rstrip("/"), arcname=d.rstrip("/").lstrip("/"))
+        if os.path.exists(self.H(d.rstrip("/"))):
+          tf.add(self.H(d.rstrip("/")), arcname=d.rstrip("/").lstrip("/"))
 
   def restore(self, snap: Path) -> None:
     if snap.exists():
       with tarfile.open(snap) as tf:
-        tf.extractall("/")
+        tf.extractall(str(self.slot.root) if self.slot.isolated else "/")
 
   def write_final(self, final_message: str, harness: str) -> None:
-    os.makedirs("/logs/agent", exist_ok=True)
-    Path("/logs/agent/final_message.md").write_text(final_message)
-    Path(f"/logs/agent/{harness}.txt").write_text(
+    os.makedirs(self.H("/logs/agent"), exist_ok=True)
+    Path(self.H("/logs/agent/final_message.md")).write_text(final_message)
+    Path(self.H(f"/logs/agent/{harness}.txt")).write_text(
         json.dumps({"type": "result", "result": final_message}) + "\n")
-    Path("/logs/agent/trajectory.json").write_text(json.dumps({
+    Path(self.H("/logs/agent/trajectory.json")).write_text(json.dumps({
         "schema_version": "ATIF-v1.7", "session_id": harness,
         "agent": {"name": harness, "version": "", "model_name": ""},
         "steps": [{"step_id": 1, "source": "user", "message": "task"},
                   {"step_id": 2, "source": "agent", "message": final_message}]}))
 
   def grade(self, judge_env: dict, timeout: int = 2400) -> dict:
-    shutil.rmtree("/tests", ignore_errors=True)
-    shutil.copytree(self.dir / "tests", "/tests")
-    shutil.rmtree("/logs/verifier", ignore_errors=True)
-    os.makedirs("/logs/verifier", exist_ok=True)
+    shutil.rmtree(self.H("/tests"), ignore_errors=True)
+    shutil.copytree(self.dir / "tests", self.H("/tests"))
+    shutil.rmtree(self.H("/logs/verifier"), ignore_errors=True)
+    os.makedirs(self.H("/logs/verifier"), exist_ok=True)
     tdf = self.dir / "tests" / "Dockerfile"
     if tdf.exists():
       self.replay(tdf, self.dir / "tests")
@@ -249,7 +258,7 @@ class TaskEnv:
     self.env = saved
     out = {"test_exit": code, "grade_sec": round(time.time() - t, 1)}
     reward = None
-    rj, rt = Path("/logs/verifier/reward.json"), Path("/logs/verifier/reward.txt")
+    rj, rt = Path(self.H("/logs/verifier/reward.json")), Path(self.H("/logs/verifier/reward.txt"))
     try:
       if rj.exists():
         d = json.loads(rj.read_text())
@@ -258,10 +267,10 @@ class TaskEnv:
         reward = float(rt.read_text().strip().split()[0])
     except Exception as e:  # noqa: BLE001
       out["reward_parse_error"] = repr(e)[:200]
-    out["grader_failed"] = Path("/logs/verifier/GRADER_FAILED.txt").exists()
+    out["grader_failed"] = Path(self.H("/logs/verifier/GRADER_FAILED.txt")).exists()
     out["reward_raw"] = reward
     out["score"] = None if reward is None else round(float(reward) / self.reward_scale, 4)
-    gj = Path("/logs/verifier/grade.json")
+    gj = Path(self.H("/logs/verifier/grade.json"))
     if gj.exists():
       out["grade_json"] = gj.read_text()[:4000]
     return out

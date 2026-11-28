@@ -113,23 +113,24 @@ def load_model(tag: str) -> bool:
 
 
 async def trial(task: str, grading: str, fam: str, variant: str, hdir: str, venv: dict,
-                root: Path) -> dict:
+                root: Path, slot=None) -> dict:
   tag, api = MODELS[fam]
   harness = variant
   cfg = f"{variant}|{fam}"
   tid = f"{cfg}|{task}".replace("|", "__").replace(":", "_")
   rec = {"config": cfg, "task": task, "grading": grading, "model": tag, "harness": harness,
          "phase": "agent"}
-  env = TaskEnvCls(root / "tasks" / task, OUT / "logs" / f"{tid}.env.log")
+  env = (TaskEnvCls(root / "tasks" / task, OUT / "logs" / f"{tid}.env.log", slot) if slot is not None
+         else TaskEnvCls(root / "tasks" / task, OUT / "logs" / f"{tid}.env.log"))
   if env.has_compose:
     rec.update(status="skipped_compose")
     return rec
   t = time.time()
-  rec["setup"] = env.setup()
+  rec["setup"] = await asyncio.to_thread(env.setup)
   rec["setup_sec"] = round(time.time() - t, 1)
   src = (SRC / hdir).resolve()
   py = kenv.harness_venv(src) if not DRY else Path(sys.executable)
-  port = 18100 + len(state["trials"]) % 800
+  port = 18100 + (slot.sid if slot is not None and slot.sid is not None else 0) * 7 + len(state["trials"]) % 400
   proc = None
   if not DRY:
     proc = minieval.start_harness(f"{py} {{src}}/serve.py", src, port, kenv.model_env(tag, api),
@@ -139,28 +140,77 @@ async def trial(task: str, grading: str, fam: str, variant: str, hdir: str, venv
       rec["status"] = "no_listen"
       return rec
     spec = minieval.TaskSpec(task_id=task, instruction=env.instruction, workdir=env.workdir,
-                             timeout_sec=AGENT_SEC, env=getattr(env, "env", {}))
+                             timeout_sec=AGENT_SEC, env=getattr(env, "env", {}),
+                             wrap=(slot.argv if slot is not None and slot.isolated else None))
     res = await EvalCls(spec, OUT / "logs" / f"{tid}.jsonl").run(f"ws://127.0.0.1:{port}")
     rec.update({k: v for k, v in res.__dict__.items() if k != "logs_tail"})
     rec["final_message"] = (res.final_message or "")[:3000]
   finally:
     if proc:
       minieval.stop(proc)
-    if not DRY:  # stop stray processes the agent started
-      kenv.sh("pkill -f PLE_MINIEVAL_CHILD >/dev/null 2>&1; true", quiet=True)
   env.write_final(rec.get("final_message", ""), harness)
   if grading == "checks":
     try:
-      rec.update(env.grade({}))
+      rec.update(await asyncio.to_thread(env.grade, {}))
     except Exception as e:  # noqa: BLE001
       rec["grade_error"] = repr(e)[:500]
   else:
     snap = SNAP / f"{tid}.tgz"
-    env.snapshot(DELIV.get(task, ["/app/", "/filesystem/"]), snap)
+    await asyncio.to_thread(env.snapshot, DELIV.get(task, ["/app/", "/filesystem/"]), snap)
     rec["snapshot"] = str(snap)
     rec["score"] = None
     rec["pending_judge"] = True
   return rec
+
+
+SLOTS = int(os.environ.get("SLOTS", "1"))
+
+
+def make_slots() -> list:
+  """SLOTS>1 uses proot isolation, only if the self-test passes (else sequential)."""
+  from bench.slots import Slot
+  if SLOTS <= 1 or DRY:
+    return [None] * max(1, SLOTS if DRY else 1)
+  ok = selftest_slots()
+  state["slot_selftest"] = ok
+  if not ok:
+    state["notes"].append("slot self-test failed: running sequentially")
+    return [None]
+  return [Slot(i, kenv.TMP / "slots") for i in range(SLOTS)]
+
+
+def selftest_slots() -> bool:
+  try:
+    import runpy
+    g = runpy.run_path(str(SRC / "scripts" / "selftest_slots.py"), run_name="selftest")
+    return bool(g["run"](kenv.TMP / "selftest", OUT / "logs"))
+  except Exception as e:  # noqa: BLE001
+    state["notes"].append(f"selftest error: {e!r}"[:400])
+    return False
+
+
+async def run_pool(jobs: list, slots: list, root: Path, pending: list) -> None:
+  queue = list(jobs)
+
+  async def worker(slot):
+    while queue:
+      if hours() > AGENT_STOP_H:
+        state["notes"].append(f"time guard: stopped agent trials at {hours():.2f} h")
+        return
+      (fam, variant, hdir, venv), task, grading = queue.pop(0)
+      try:
+        rec = await trial(task, grading, fam, variant, hdir, venv, root, slot)
+      except Exception:  # noqa: BLE001
+        rec = {"config": f"{variant}|{fam}", "task": task, "grading": grading,
+               "status": "runner_error", "error": traceback.format_exc()[-1500:]}
+      if rec.get("pending_judge"):
+        rec["slot_root"] = str(slot.root) if slot is not None and slot.isolated else None
+        pending.append(rec)
+      record(rec)
+      print(f"[{hours():.2f}h] slot={getattr(slot, 'sid', None)} {rec.get('config')} {task}: "
+            f"{rec.get('status')} score={rec.get('score')}", flush=True)
+
+  await asyncio.gather(*(worker(s) for s in slots))
 
 
 def main() -> None:
@@ -202,8 +252,16 @@ def main() -> None:
   write_summary()
 
   pending: list[dict] = []
+  slots = make_slots()
+  state["slots"] = [sl.sid for sl in slots]
+  phases: list[tuple[str, list]] = []  # consecutive configs of one family share a model load
+  for c in CONFIGS:
+    if phases and phases[-1][0] == c[0]:
+      phases[-1][1].append(c)
+    else:
+      phases.append((c[0], [c]))
   loaded = None
-  for fam, variant, hdir, venv in CONFIGS:
+  for fam, cfgs in phases:
     if hours() > AGENT_STOP_H:
       break
     tag = MODELS[fam][0]
@@ -214,20 +272,11 @@ def main() -> None:
         continue
       loaded = tag
       state.setdefault("load_sec", {})[tag] = round(time.time() - t, 1)
-    for task, grading in TASKS.items():
-      if hours() > AGENT_STOP_H:
-        state["notes"].append(f"time guard: stopped agent trials at {hours():.2f} h")
-        break
-      try:
-        rec = asyncio.run(trial(task, grading, fam, variant, hdir, venv, root))
-      except Exception as e:  # noqa: BLE001
-        rec = {"config": f"{variant}|{fam}", "task": task, "grading": grading,
-               "status": "runner_error", "error": traceback.format_exc()[-1500:]}
-      if rec.get("pending_judge"):
-        pending.append(rec)
-      record(rec)
-      print(f"[{hours():.2f}h] {rec.get('config')} {task}: {rec.get('status')} score={rec.get('score')}",
-            flush=True)
+    if not DRY:
+      for _, _, hdir, _ in cfgs:
+        kenv.harness_venv((SRC / hdir).resolve())
+    jobs = [(c, task, grading) for c in cfgs for task, grading in TASKS.items()]
+    asyncio.run(run_pool(jobs, slots, root, pending))
 
   # ---------------------------------------------------------------- judge pass
   judge = None

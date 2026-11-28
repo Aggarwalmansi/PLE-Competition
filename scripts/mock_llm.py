@@ -16,7 +16,17 @@ LOCK = threading.Lock()
 STATE = {"i": 0, "log": []}
 
 
+AUTO_TARGET = os.environ.get("MOCK_AUTO_TARGET")
+
+
 def next_item(body):
+  if AUTO_TARGET:  # stateless mode: write the target once, then finish (safe for concurrent sessions)
+    msgs = body.get("messages", [])
+    with LOCK:
+      STATE["i"] += 1
+    if any(m.get("role") == "tool" for m in msgs):
+      return {"text": "done (mock auto)"}
+    return {"tool": "write_file", "args": {"path": AUTO_TARGET, "content": "# report\nselftest ok\n"}}
   with LOCK:
     i = STATE["i"]
     STATE["i"] += 1
