@@ -219,8 +219,10 @@ def tool_defs(tool) -> list[dict]:
         "write_document",
         "Create a real office document in the task container. For .docx, give Markdown-like text "
         "(# headings, - bullets, 1. lists, **bold**, | pipe | tables |). For .xlsx, give JSON "
-        '{"SheetName": [["header", ...], [1, 2, "=A2*B2"], ...]} (formulas allowed). Other '
-        "extensions are written as plain text.",
+        '{"SheetName": [["header", ...], [1, 2, 2], ...]}. Write computed NUMBERS in cells: a '
+        'formula cell ("=A2*B2") is saved without a value, so a program reading the workbook '
+        "sees it blank; if formulas are wanted, add them in an extra column beside the values. "
+        "Other extensions are written as plain text.",
         ["path", "content"], path={"type": "string"}, content={"type": "string"}))
   if CALC:
     defs.append(tool(
