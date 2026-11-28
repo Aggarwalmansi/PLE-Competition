@@ -123,6 +123,7 @@ def download_dataset(revision: str | None = None, allow: list[str] | None = None
   if not tok:
     raise RuntimeError("HF_TOKEN secret is not attached to this notebook")
   sh("pip -q install -U 'huggingface_hub>=0.30' >/dev/null 2>&1", quiet=True)
+  os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # keep Kaggle logs readable
   from huggingface_hub import snapshot_download  # type: ignore
   p = snapshot_download("google/physical-engineerings-last-exam", repo_type="dataset",
                         revision=revision, local_dir=str(DATA), token=tok,

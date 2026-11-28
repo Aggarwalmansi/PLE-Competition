@@ -231,7 +231,10 @@ def main() -> None:
       print(state["fatal"])
       return
     t = time.time()
-    root = kenv.download_dataset()
+    allow = [f"tasks/{t}/**" for t in TASKS] + [
+        "tasks/*/task.toml", "tasks/*/environment/Dockerfile", "tasks/*/environment/*compose*",
+        "tasks/*/tests/test.sh", "*.md", "*.yaml", "*.json"]
+    root = kenv.download_dataset(allow=None if os.environ.get("FULL_DOWNLOAD") == "1" else allow)
     state["download_sec"] = round(time.time() - t, 1)
     kenv.sh(f"du -sh {root} {root}/* | tail -8")
     # structural summary of all tasks for RECON (no instructions/rubrics/answers)
