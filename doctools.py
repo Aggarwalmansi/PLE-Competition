@@ -34,11 +34,30 @@ def read_bytes(name: str, data: bytes, max_chars: int = MAX_CHARS) -> str:
       return _clip(_pdf_text(data), max_chars)
     if ext == "pptx":
       return _clip(_pptx_text(data), max_chars)
+    if ext == "zip":
+      return _clip(_zip_text(data, max_chars), max_chars)
   except Exception as e:  # noqa: BLE001
     return f"error: could not parse {name} as .{ext}: {type(e).__name__}: {e}"[:500]
   if b"\0" in data[:4096]:
     return f"{name} is binary ({len(data)} bytes) and not a supported document type."
   return _clip(data.decode("utf-8", "replace"), max_chars)
+
+
+def _zip_text(data: bytes, max_chars: int) -> str:
+  import zipfile
+  z = zipfile.ZipFile(io.BytesIO(data))
+  names = z.namelist()
+  out = [f"zip with {len(names)} entries: " + ", ".join(names[:80])]
+  budget = max_chars
+  for n in names:
+    if n.endswith("/") or budget <= 0:
+      continue
+    ext = n.rsplit(".", 1)[-1].lower() if "." in n else ""
+    if ext in ("docx", "xlsx", "xlsm", "pdf", "pptx", "md", "txt", "csv", "json", "yaml", "yml", "html", "xml", "py"):
+      t = read_bytes(n, z.read(n), min(budget, 20_000))
+      out.append(f"=== {n} ===\n{t}")
+      budget -= len(t)
+  return "\n".join(out)
 
 
 def _clip(t: str, n: int) -> str:

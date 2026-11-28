@@ -11,12 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 work = Path(sys.argv[1]).resolve()
 target = work / "app" / "output" / "report.md"
-os.environ["MOCK_SCRIPT"] = json.dumps([
+T = str(target)
+os.environ.setdefault("MOCK_SCRIPT", json.dumps([
     {"tool": "bash", "args": {"command": "ls"}},
     {"text": "All done, report written."},                       # premature finish -> gate
     {"tool": "write_file", "args": {"path": str(target), "content": "# Report\nok\n"}},
     {"text": "Wrote the report."},
-])
+]))
 sys.path.insert(0, str(ROOT / "scripts"))
 import mock_llm  # noqa: E402
 from bench import minieval  # noqa: E402
@@ -28,8 +29,9 @@ async def main():
   env = {"MODEL_NAME": "mock", "MODEL_API": "openai-compatible/mock",
          "MODEL_BASE_URL": "http://127.0.0.1:18555/v1", "OPENAI_BASE_URL": "http://127.0.0.1:18555/v1",
          "MODEL_API_KEY": "x", "OPENAI_API_KEY": "x"}
-  flags = {"PLE_GATE": os.environ.get("PLE_GATE", "1"), "PLE_CTRL": os.environ.get("PLE_CTRL", "1"),
-           "REASONING_EFFORT": "high"}
+  flags = {k: os.environ.get(k, d) for k, d in (("PLE_GATE", "1"), ("PLE_CTRL", "1"), ("PLE_CHECKLIST", "0"),
+                                                ("PLE_VERIFY", "0"), ("PLE_DOCS", "0"), ("PLE_CALC", "0"))}
+  flags["REASONING_EFFORT"] = "high"
   log = work / "serve.log"
   proc = minieval.start_harness(f"{sys.executable} {{src}}/serve.py", ROOT, 18556, env, flags, log)
   try:

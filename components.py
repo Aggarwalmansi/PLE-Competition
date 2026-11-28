@@ -209,3 +209,48 @@ class Controller:
       msgs.append("A large part of the time is used and no deliverable has been written yet. Write a "
                   "complete first version of every requested deliverable now, then refine it.")
     return ("\n[controller] " + " ".join(msgs)) if msgs else ""
+
+
+# ------------------------------------------------------------------ H4 checklist, H3 verifier
+CHECKLIST = os.environ.get("PLE_CHECKLIST", "0") == "1"
+VERIFY = os.environ.get("PLE_VERIFY", "0") == "1"
+
+CHECKLIST_PROMPT = """Read the task below and extract every explicit requirement as a numbered checklist. \
+Include: each deliverable (exact path, file name, format), each quantity or result to compute or report, \
+each standard/code or method the task requires, each constraint or acceptance criterion, and each required \
+section, table or field. One short line per item, quoting exact paths and names. Do not solve the task.
+
+TASK:
+{task}"""
+
+CHECKLIST_REVIEW = """Before finishing, go through the requirement checklist item by item and check each \
+against the files you produced (open them again). If any item is missing, wrong or only partly done, fix \
+it now. Then answer with your final summary.
+
+CHECKLIST:
+{checklist}"""
+
+VERIFY_SYSTEM = """You are an independent checking engineer. You did not do this work. You receive the \
+task and the text of the deliverables. Recompute every key number you can from the inputs stated in the \
+task and deliverables (show the short calculation), check units and unit conversions, check that each \
+required item is present, and check internal consistency (the same quantity must have the same value \
+everywhere). Report ONLY concrete, checkable problems."""
+
+VERIFY_USER = """TASK:
+{task}
+
+DELIVERABLES (text extracted from the files):
+{deliverables}
+
+List the problems as a numbered list, each with: where it is, what is wrong, what the correct value or \
+content should be. If you find no concrete problem, answer exactly: NO PROBLEMS FOUND"""
+
+VERIFY_FEEDBACK = """An independent checker reviewed your deliverables and reported the issues below. For \
+each one, verify it yourself (it can be wrong). Fix the ones that are real, in the files, then answer with \
+your final summary.
+
+{report}"""
+
+
+def clip_mid(text: str, n: int) -> str:
+  return text if len(text) <= n else text[: n // 2] + "\n...[omitted]...\n" + text[-n // 2:]

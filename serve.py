@@ -826,6 +826,76 @@ class Agent:
     self.targets: comp.Targets | None = None
     self.ctrl: comp.Controller | None = None
     self.gate_rounds = 0
+    self.written: list[str] = []
+    self.checklist = ""
+    self.reviewed = False
+    self.verified = False
+
+  async def side_call(self, messages: list[dict[str, Any]]) -> str:
+    """One tool-free call in a separate context (checklist, verifier)."""
+    saved = self.messages
+    self.messages = messages
+    try:
+      return visible((await self.complete(tool_choice="none")).text)
+    except Exception as exc:  # noqa: BLE001  side calls never break the run
+      await self.session.log(f"side call failed: {exc!r}"[:300])
+      return ""
+    finally:
+      self.messages = saved
+
+  async def deliverables_text(self, budget: int = 30_000) -> str:
+    paths = list(self.targets.targets) if self.targets else []
+    for p in self.written:
+      if p not in paths:
+        paths.append(p)
+    files: list[str] = []
+    for p in paths:
+      if p.endswith("/"):
+        r = await self.session.exec(f"find {json.dumps(p)} -type f 2>/dev/null | head -40", timeout_sec=60)
+        files += [f for f in r.get("output", "").splitlines() if f.strip()]
+      else:
+        files.append(p)
+    out = []
+    for f in files[:40]:
+      if budget <= 0:
+        break
+      try:
+        data = await self.session.read_file(self.path(f))
+      except taskbridge.TaskError:
+        continue
+      t = await asyncio.to_thread(doctools.read_bytes, f, data, min(budget, 15_000))
+      out.append(f"=== {f} ===\n{t}")
+      budget -= len(t)
+    return "\n".join(out)
+
+  async def final_checks(self) -> str | None:
+    """PLE: the message to send back instead of finishing, or None to finish."""
+    left = self.session.time_left()
+    roomy = left is None or left > self.finish_margin + 600
+    issues = await self.gate_issues()
+    if issues:
+      self.gate_rounds += 1
+      await self.session.log(f"PLE gate round {self.gate_rounds}: {issues}"[:1500])
+      return ("Before finishing, a check of the deliverables found problems:\n- "
+              + "\n- ".join(issues)
+              + "\nFix them (create each missing file at exactly that path, in a valid format), "
+              "then answer again with your summary.")
+    if comp.CHECKLIST and self.checklist and not self.reviewed and roomy:
+      self.reviewed = True
+      await self.session.log("PLE checklist review")
+      return comp.CHECKLIST_REVIEW.format(checklist=self.checklist)
+    if comp.VERIFY and not self.verified and roomy:
+      self.verified = True
+      text = await self.deliverables_text()
+      if text.strip():
+        report = await self.side_call([
+            {"role": "system", "content": comp.VERIFY_SYSTEM},
+            {"role": "user", "content": comp.VERIFY_USER.format(
+                task=comp.clip_mid(self.session.instruction, 20_000), deliverables=text)}])
+        await self.session.log(f"PLE verifier: {report[:1200]}")
+        if report and "NO PROBLEMS FOUND" not in report.upper():
+          return comp.VERIFY_FEEDBACK.format(report=comp.clip_mid(report, 12_000))
+    return None
 
   async def deliverable_report(self) -> dict:
     t = self.targets
@@ -883,6 +953,13 @@ class Agent:
         self.targets = None
     if comp.CTRL:
       self.ctrl = comp.Controller(left)
+    if comp.CHECKLIST:
+      self.checklist = await self.side_call([{"role": "user", "content": comp.CHECKLIST_PROMPT.format(
+          task=comp.clip_mid(self.session.instruction, 30_000))}])
+      if self.checklist:
+        self.messages.append({"role": "user", "content": (
+            "Requirement checklist extracted from the task (plan with it and check your work "
+            "against it):\n" + self.checklist)})
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -922,16 +999,10 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          issues = await self.gate_issues()
-          if issues:
-            self.gate_rounds += 1
-            await self.session.log(f"PLE gate round {self.gate_rounds}: {issues}"[:1500])
+          feedback = await self.final_checks()
+          if feedback:
             nudges = 0
-            self.messages.append({"role": "user", "content": (
-                "Before finishing, a check of the deliverables found problems:\n- "
-                + "\n- ".join(issues)
-                + "\nFix them (create each missing file at exactly that path, in a valid format), "
-                "then answer again with your summary.")})
+            self.messages.append({"role": "user", "content": feedback})
             continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
@@ -1561,6 +1632,10 @@ class Agent:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     if self.ctrl:
       self.ctrl.observe(name, args, self.targets.targets if self.targets else [])
+    if name in ("write_file", "write_document", "edit_file") and args.get("path"):
+      p = self.path(str(args["path"]))
+      if p not in self.written:
+        self.written.append(p)
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}

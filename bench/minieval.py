@@ -133,7 +133,8 @@ class Evaluator:
 
   async def _read(self, path: str) -> dict:
     self.res.n_read += 1
-    cmd = f"base64 -w0 -- {shlex.quote(path)} 2>/dev/null && test -f {shlex.quote(path)}"
+    q = shlex.quote(path)
+    cmd = f"test -f {q} && base64 < {q} | tr -d '\\n'"
     r = await self._exec_quiet(cmd)
     if r is None:
       return {"ok": False, "error": f"cannot read {path}"}
