@@ -40,6 +40,7 @@ from typing import Any
 import openai
 import taskbridge
 import components as comp  # PLE: switchable harness components
+import doctools  # PLE: harness-side document + calc tools
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -237,6 +238,7 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+TOOLS += doctools.tool_defs(tool)  # PLE (H2 calc, H6 documents), empty unless enabled
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -1575,6 +1577,9 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "read_document": self.read_document,
+          "write_document": self.write_document,
+          "calc": self.calc,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1647,6 +1652,24 @@ class Agent:
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def read_document(self, path: str) -> str:
+    """PLE H6: parse an office/pdf file harness-side."""
+    data = await self.session.read_file(self.path(path))
+    return await asyncio.to_thread(doctools.read_bytes, path, data)
+
+  async def write_document(self, path: str, content: str) -> str:
+    """PLE H6: build a real docx/xlsx harness-side and write its bytes."""
+    try:
+      data = await asyncio.to_thread(doctools.build_document, path, content)
+    except Exception as exc:  # noqa: BLE001
+      return f"error: could not build {path}: {type(exc).__name__}: {exc}"[:600]
+    size = await self.session.write_file(self.path(path), data)
+    return f"{path} written ({size} bytes)"
+
+  async def calc(self, code: str) -> str:
+    """PLE H2: deterministic arithmetic with units, outside the task container."""
+    return await asyncio.to_thread(doctools.run_calc, code)
 
   async def write_file(
       self, path: str, content: str, append: bool = False

@@ -1,2 +1,7 @@
 openai==3.26.1
 websockets==15.0.1
+python-docx==1.1.2
+openpyxl==3.1.5
+pypdf==5.1.0
+pint==0.24.4
+numpy==2.1.3
