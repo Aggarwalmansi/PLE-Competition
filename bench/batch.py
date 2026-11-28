@@ -181,12 +181,43 @@ def make_slots() -> list:
   from bench.slots import Slot
   if SLOTS <= 1 or DRY:
     return [None] * max(1, SLOTS if DRY else 1)
+  kenv.sh("command -v proot >/dev/null || (apt-get -qq update >/dev/null 2>&1; "
+          "apt-get -qq install -y proot >/dev/null 2>&1); proot --version | head -2", quiet=False)
   ok = selftest_slots()
   state["slot_selftest"] = ok
   if not ok:
     state["notes"].append("slot self-test failed: running sequentially")
     return [None]
   return [Slot(i, kenv.TMP / "slots") for i in range(SLOTS)]
+
+
+def preflight(configs: list) -> list:
+  """R003: a missing module made our harness fail to start and 32 trials were wasted.
+  Start every config's harness once (no model needed to listen); drop the ones that fail."""
+  if DRY:
+    return configs
+  keep = []
+  for fam, variant, hdir, venv in configs:
+    src = (SRC / hdir).resolve()
+    log = OUT / "logs" / f"preflight__{variant}__{fam}.serve.log"
+    try:
+      py = kenv.harness_venv(src)
+      proc = minieval.start_harness(f"{py} {{src}}/serve.py", src, 18990, kenv.model_env(*MODELS[fam]),
+                                    {**HARNESS_ENV, **venv}, log)
+      ok = asyncio.run(minieval.wait_port(18990, 90))
+      minieval.stop(proc)
+    except Exception as e:  # noqa: BLE001
+      ok = False
+      state["notes"].append(f"preflight {variant}|{fam}: {e!r}"[:300])
+    state.setdefault("preflight", {})[f"{variant}|{fam}"] = ok
+    if ok:
+      keep.append((fam, variant, hdir, venv))
+    else:
+      tail = log.read_text()[-600:] if log.exists() else ""
+      state["notes"].append(f"preflight FAILED {variant}|{fam}: {tail}")
+      print(f"PREFLIGHT FAILED {variant}|{fam}\n{tail}", flush=True)
+  write_summary()
+  return keep
 
 
 def selftest_slots() -> bool:
@@ -266,6 +297,8 @@ def main() -> None:
     kenv.ollama_install(ctx=32768, parallel=2)
   write_summary()
 
+  global CONFIGS
+  CONFIGS = preflight(CONFIGS)
   pending: list[dict] = []
   slots = make_slots()
   state["slots"] = [getattr(sl, "sid", None) for sl in slots]
