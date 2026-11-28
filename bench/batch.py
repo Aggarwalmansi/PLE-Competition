@@ -253,7 +253,7 @@ def main() -> None:
 
   pending: list[dict] = []
   slots = make_slots()
-  state["slots"] = [sl.sid for sl in slots]
+  state["slots"] = [getattr(sl, "sid", None) for sl in slots]
   phases: list[tuple[str, list]] = []  # consecutive configs of one family share a model load
   for c in CONFIGS:
     if phases and phases[-1][0] == c[0]:
