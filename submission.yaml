@@ -1,0 +1,11 @@
+name: ple-agent
+model_api: google-cloud/gemma-4-26b
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+# Gemma 4 26B: compact before the window fills; components on (see components.py)
+env:
+  COMPACT_AT_TOKENS: "90000"
+  PLE_GATE: "1"
+  PLE_CTRL: "1"

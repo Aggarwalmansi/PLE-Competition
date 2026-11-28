@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = "mansiaggarwal88/ple-competition-workspace"
-INCLUDE = ["bench", "jobs", "baselines", "harness", "scripts"]
+INCLUDE = ["bench", "jobs", "baselines", "harness", "scripts", "serve.py", "taskbridge.py",
+           "components.py", "requirements.txt", "submission.yaml"]
 SKIP = {"__pycache__", ".DS_Store", "artifacts", "runs"}
 
 

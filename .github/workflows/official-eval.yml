@@ -1,0 +1,111 @@
+# Official dev-set evaluation with google-research/ple eval/run.py (needs Docker).
+# Manual trigger only: never runs on push. Launch only after the owner's OK.
+#
+# Model: AI Studio free tier via `gemini/<model>` (GEMINI_API_KEY secret). Per the
+# rules, artifacts may come from a personal model; model_api is switched to the
+# google-cloud/* id before committing artifacts (documented in the writeup).
+# Judge: AI Studio OpenAI-compatible endpoint (same key), model chosen per run.
+# Data: tasks are downloaded inside the runner (HF_TOKEN secret) and never uploaded;
+# only exported deliverables (artifacts/) and results.json are kept as workflow artifacts.
+
+name: official-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      entry_dir:
+        description: "Entry folder inside this repo (has submission.yaml)"
+        default: "baselines/custom-openai"
+      model:
+        description: "AI Studio model id for the harness (gemini/<id>)"
+        default: "gemma-4-26b-a4b-it"
+      judge_model:
+        description: "AI Studio model id for the judge"
+        default: "gemini-3.8-flash"
+      tasks:
+        description: "JSON list of dev task ids"
+        default: '["wind-diaphragm-shear","lv-cable-sizing","fire-test-validation-memo"]'
+      max_parallel:
+        description: "Parallel task jobs (free-tier rate limits)"
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(github.event.inputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJSON(github.event.inputs.tasks) }}
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+                      /usr/local/julia* /opt/hostedtoolcache/go /opt/hostedtoolcache/PyPy || true
+          docker system prune -af --volumes || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          path: harness-repo
+
+      - name: Checkout official kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          path: ple
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+
+      - name: Prepare entry as its own git repo
+        env:
+          MODEL: ${{ github.event.inputs.model }}
+        run: |
+          cp -r "harness-repo/${{ github.event.inputs.entry_dir }}" entry
+          cd entry
+          rm -rf artifacts
+          # local-run model: AI Studio (swap to google-cloud/* before committing artifacts)
+          sed -i -E "s#^model_api:.*#model_api: gemini/${MODEL}#" submission.yaml
+          git init -q && git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm entry
+
+      - name: Run task (official eval/run.py)
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          JUDGE_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai
+          JUDGE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          JUDGE_MODEL: ${{ github.event.inputs.judge_model }}
+        run: |
+          uv run python eval/run.py ../entry --tasks "${{ matrix.task }}" --trials 1 \
+            --out ../run || echo "eval exit $?"
+          df -h /
+
+      - name: Collect results (no task data)
+        if: always()
+        run: |
+          mkdir -p keep
+          cp run/results.json keep/ 2>/dev/null || true
+          cp -r entry/artifacts keep/artifacts 2>/dev/null || true
+          python3 - <<'EOF' || true
+          import json; r = json.load(open("keep/results.json"))
+          print(json.dumps({k: v for k, v in r.items() if k != "tasks"}, indent=1)[:2000])
+          EOF
+          docker image prune -af || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-${{ matrix.task }}
+          path: keep/
+          retention-days: 14
