@@ -23,7 +23,16 @@ from pathlib import Path
 
 from bench.slots import Slot
 
-ALWAYS_WIPE = ["/app", "/filesystem", "/logs", "/tests", "/solution", "/output"]
+ALWAYS_WIPE = ["/app", "/filesystem", "/logs", "/tests", "/solution", "/output", "/workspace", "/data"]
+_LN = re.compile(r"^ln\s+-[sfnT]*s[sfnT]*\s+(/\S+)\s+(/\S+)$")
+
+
+def _rm(p: str) -> None:
+  """Removes a file, symlink (without following it) or directory tree."""
+  if os.path.islink(p) or os.path.isfile(p):
+    os.unlink(p)
+  elif os.path.isdir(p):
+    shutil.rmtree(p, ignore_errors=True)
 
 
 def parse_dockerfile(text: str) -> list[str]:
@@ -120,7 +129,21 @@ class TaskEnv:
     for p in ALWAYS_WIPE + sorted(self.created):
       if p in ("/", "/usr", "/etc", "/root", "/tmp", "/kaggle", "/opt", "/var", "/home", "/bin", "/lib"):
         continue
-      shutil.rmtree(p, ignore_errors=True)
+      _rm(p)  # R002a: a dangling /filesystem symlink survived rmtree and broke later tasks
+
+  def _link(self, src: str, dst: str) -> bool:
+    """`ln -s SRC DST` done on host paths, so it also works inside a proot slot where
+    DST is a pre-created bind folder (plain ln would put the link inside it)."""
+    hs, hd = self.H(src), self.H(dst)
+    if os.path.isdir(hd) and not os.path.islink(hd) and os.listdir(hd):
+      return False  # non-empty real folder: let bash decide (same as Docker would fail)
+    if os.path.lexists(hd):
+      _rm(hd)
+    os.makedirs(os.path.dirname(hd) or "/", exist_ok=True)
+    os.symlink(hs, hd)
+    top = "/" + dst.strip("/").split("/")[0]
+    self.created.add(top)
+    return True
 
   def _copy(self, args: list[str], ctx: Path) -> None:
     args = [a for a in args if not a.startswith("--")]
@@ -203,7 +226,23 @@ class TaskEnv:
             cmd = "\n".join(body.splitlines()[1:-1])
           else:                                # RUN cat <<EOF > f ... -> bash handles it
             cmd = body
-        code = self.sh(cmd, cwd=self.workdir if os.path.isdir(self.H(self.workdir)) else "/")
+        parts = [c.strip() for c in cmd.split("&&")] if "ln " in cmd and "\n" not in cmd else [cmd]
+        rest, code = [], 0
+        cwd = self.workdir if os.path.isdir(self.H(self.workdir)) else "/"
+        for c in parts:
+          m = _LN.match(c)
+          if m:
+            if rest:
+              code = self.sh(" && ".join(rest), cwd=cwd)
+              rest = []
+              if code:
+                break
+            if self._link(m.group(1), m.group(2)):
+              self._w(f"$ {c}  [native symlink]")
+              continue
+          rest.append(c)
+        if rest and not code:
+          code = self.sh(" && ".join(rest), cwd=cwd)
         stats["run_ok" if code == 0 else "run_fail"] += 1
       elif kw == "USER":
         stats["skipped"].append(line[:100])  # everything runs as root here

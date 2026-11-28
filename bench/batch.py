@@ -101,6 +101,9 @@ else:
 def load_model(tag: str) -> bool:
   if DRY:
     return True
+  note = kenv.ensure_ollama()
+  if note:
+    state["notes"].append(f"before loading {tag}: {note}")
   kenv.ollama_unload_all()
   if not kenv.ollama_pull(tag):
     return False
@@ -130,6 +133,12 @@ async def trial(task: str, grading: str, fam: str, variant: str, hdir: str, venv
   rec["setup_sec"] = round(time.time() - t, 1)
   src = (SRC / hdir).resolve()
   py = kenv.harness_venv(src) if not DRY else Path(sys.executable)
+  if not DRY:  # setup may run apt/pip as root; make sure the model server survived
+    async with OLLAMA_LOCK:
+      note = await asyncio.to_thread(kenv.ensure_ollama, tag)
+    if note:
+      rec["ollama_restart"] = note
+      state["notes"].append(f"{task}: {note}")
   port = 18100 + (slot.sid if slot is not None and slot.sid is not None else 0) * 7 + len(state["trials"]) % 400
   proc = None
   if not DRY:
@@ -164,6 +173,7 @@ async def trial(task: str, grading: str, fam: str, variant: str, hdir: str, venv
 
 
 SLOTS = int(os.environ.get("SLOTS", "1"))
+OLLAMA_LOCK: asyncio.Lock  # created per event loop in run_pool
 
 
 def make_slots() -> list:
@@ -190,6 +200,8 @@ def selftest_slots() -> bool:
 
 
 async def run_pool(jobs: list, slots: list, root: Path, pending: list) -> None:
+  global OLLAMA_LOCK
+  OLLAMA_LOCK = asyncio.Lock()
   queue = list(jobs)
 
   async def worker(slot):

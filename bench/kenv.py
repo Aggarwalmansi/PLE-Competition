@@ -58,6 +58,7 @@ class GPUClock:
 # ---------------------------------------------------------------- models (Ollama)
 
 def ollama_install(ctx: int = 32768, parallel: int = 2) -> None:
+  _SERVE_ARGS.update(ctx=ctx, parallel=parallel)
   if sh("command -v ollama", quiet=True)[0] != 0:
     sh("apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y zstd pciutils lshw >/dev/null 2>&1; "
        "curl -fsSL https://ollama.com/install.sh | sh", timeout=900)
@@ -80,6 +81,33 @@ def ollama_install(ctx: int = 32768, parallel: int = 2) -> None:
 def ollama_restart(ctx: int, parallel: int) -> None:
   sh("pkill -f 'ollama serve' || true; sleep 3", quiet=True)
   ollama_install(ctx, parallel)
+
+
+def ollama_alive() -> bool:
+  try:
+    urllib.request.urlopen(OLLAMA + "/api/version", timeout=3)
+    return True
+  except Exception:  # noqa: BLE001
+    return False
+
+
+_SERVE_ARGS = {"ctx": 32768, "parallel": 2}
+
+
+def ensure_ollama(tag: str | None = None) -> str | None:
+  """R002a: the server died mid-run (no crash in its log) and every later trial failed.
+  If it is down, record memory/kernel hints, restart it and re-warm `tag`. Returns a note."""
+  if ollama_alive():
+    return None
+  _, hint = sh("free -m | sed -n 2p; dmesg 2>/dev/null | grep -i -E 'killed|oom' | tail -3", quiet=True)
+  ollama_restart(**_SERVE_ARGS)
+  ok = ollama_alive()
+  if ok and tag:
+    try:
+      chat(tag, [{"role": "user", "content": "Say OK."}], max_tokens=50, timeout=1200)
+    except Exception as e:  # noqa: BLE001
+      hint += f" warm-up failed: {e!r}"
+  return f"ollama was down; restarted ok={ok}; {hint.strip()}"[:400]
 
 
 def ollama_pull(tag: str) -> bool:
