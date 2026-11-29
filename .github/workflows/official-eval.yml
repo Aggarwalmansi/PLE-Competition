@@ -1,55 +1,96 @@
-# Official dev-set evaluation with google-research/ple eval/run.py (needs Docker).
-# Manual trigger only: never runs on push. Launch only after the owner's OK.
+# Official dev-set evaluation: google-research/ple eval/run.py (Docker + Harbor), one task per job.
 #
-# Model: AI Studio free tier via `gemini/<model>` (GEMINI_API_KEY secret). Per the
-# rules, artifacts may come from a personal model; model_api is switched to the
-# google-cloud/* id before committing artifacts (documented in the writeup).
-# Judge: AI Studio OpenAI-compatible endpoint (same key), model chosen per run.
-# Data: tasks are downloaded inside the runner (HF_TOKEN secret) and never uploaded;
-# only exported deliverables (artifacts/) and results.json are kept as workflow artifacts.
+# Start it:
+#   - push a change to eval-request.yaml (the request file drives everything), or
+#   - gh workflow run official-eval.yml            (uses eval-request.yaml as committed)
+#   - gh workflow run official-eval.yml -f mode=smoke   (inputs override the file)
+#
+# Modes:
+#   smoke : no model call, no dataset. Checks the runner (CPU/RAM/disk, docker --cpus 4),
+#           kit validate + kit build + kit up (server listens). Safe to run any time.
+#   eval  : real tasks with the AI Studio model. BLOCKED unless the repo variable
+#           EVAL_ALLOWED is "true" (the owner sets it after confirming free-tier data use).
+#
+# Data: this repo may be public, so job logs and plain artifacts are world-readable. Task
+# content never goes to the log (eval output goes to a file); everything kept from a run is
+# encrypted with the ARTIFACT_KEY secret (AES-256, openssl). Without ARTIFACT_KEY only a
+# numbers-only summary (task id, score, status, tokens, seconds) is uploaded.
+# Model: gemini/<model> on AI Studio (GEMINI_API_KEY). Per the rules, artifacts may come from
+# a personal model; model_api is switched to google-cloud/* before artifacts are committed.
 
 name: official-eval
 
 on:
+  push:
+    branches: [main]
+    paths: [eval-request.yaml]
   workflow_dispatch:
     inputs:
-      entry_dir:
-        description: "Entry folder inside this repo (has submission.yaml)"
-        default: "baselines/custom-openai"
-      model:
-        description: "AI Studio model id for the harness (gemini/<id>)"
-        default: "gemma-4-26b-a4b-it"
-      judge_model:
-        description: "AI Studio model id for the judge"
-        default: "gemini-3.8-flash"
+      mode:
+        description: "smoke | eval (empty = value in eval-request.yaml)"
+        default: ""
       tasks:
-        description: "JSON list of dev task ids"
-        default: '["wind-diaphragm-shear","lv-cable-sizing","fire-test-validation-memo"]'
-      max_parallel:
-        description: "Parallel task jobs (free-tier rate limits)"
-        default: "1"
+        description: "comma-separated task ids, or nonworld17 (empty = file)"
+        default: ""
+      label:
+        description: "run label (empty = file)"
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: official-eval
+  cancel-in-progress: false
+
 jobs:
-  task:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.p.outputs.mode }}
+      label: ${{ steps.p.outputs.label }}
+      tasks: ${{ steps.p.outputs.tasks }}
+      max_parallel: ${{ steps.p.outputs.max_parallel }}
+      cfg: ${{ steps.p.outputs.cfg }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - id: p
+        env:
+          IN_MODE: ${{ github.event.inputs.mode }}
+          IN_TASKS: ${{ github.event.inputs.tasks }}
+          IN_LABEL: ${{ github.event.inputs.label }}
+          EVAL_ALLOWED: ${{ vars.EVAL_ALLOWED }}
+        run: uv run --no-project --with pyyaml python scripts/ci_plan.py eval-request.yaml >> "$GITHUB_OUTPUT"
+
+  task:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(github.event.inputs.max_parallel) }}
+      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
       matrix:
-        task: ${{ fromJSON(github.event.inputs.tasks) }}
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      CFG: ${{ needs.plan.outputs.cfg }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      LABEL: ${{ needs.plan.outputs.label }}
+      TASK: ${{ matrix.task }}
     steps:
       - name: Free disk space
         run: |
-          df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
                       /usr/local/julia* /opt/hostedtoolcache/go /opt/hostedtoolcache/PyPy || true
-          docker system prune -af --volumes || true
-          df -h /
+          docker system prune -af --volumes >/dev/null 2>&1 || true
+
+      - name: Runner facts
+        run: |
+          echo "nproc=$(nproc)  mem=$(free -g | awk '/Mem/{print $2}')G  disk_free=$(df -BG --output=avail / | tail -1)"
+          docker info --format 'docker cpus={{.NCPU}} mem={{.MemTotal}}'
+          if docker run --rm --cpus 4 alpine true >/dev/null 2>&1; then echo "docker --cpus 4: OK"; else echo "docker --cpus 4: FAILS (4-CPU tasks cannot run here)"; fi
 
       - uses: actions/checkout@v4
         with:
@@ -64,48 +105,60 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Install Harbor
-        run: uv tool install harbor==0.20.0 --with websockets
+        run: uv tool install harbor==0.20.0 --with websockets >/dev/null && harbor --version
 
-      - name: Prepare entry as its own git repo
+      - name: Prepare entry (own git repo, dev settings)
+        run: uv run --no-project --with pyyaml python harness-repo/scripts/ci_entry.py harness-repo entry
+
+      - name: Smoke (no model, no data)
+        if: env.MODE == 'smoke'
+        working-directory: ple
         env:
-          MODEL: ${{ github.event.inputs.model }}
+          GEMINI_API_KEY: smoke-no-key
         run: |
-          cp -r "harness-repo/${{ github.event.inputs.entry_dir }}" entry
-          cd entry
-          rm -rf artifacts
-          # local-run model: AI Studio (swap to google-cloud/* before committing artifacts)
-          sed -i -E "s#^model_api:.*#model_api: gemini/${MODEL}#" submission.yaml
-          git init -q && git add -A
-          git -c user.name=ci -c user.email=ci@localhost commit -qm entry
+          uv run python -m kit validate ../entry
+          uv run python -m kit build ../entry > ../build.log 2>&1 || { tail -40 ../build.log; exit 1; }
+          echo "build OK"
+          (timeout 300 uv run python -m kit up ../entry > ../up.log 2>&1 &)
+          for i in $(seq 1 60); do grep -q "ws://" ../up.log && break; sleep 5; done
+          grep -o "ws://[^ ]*" ../up.log | head -1 && echo "listen OK" || { tail -30 ../up.log; exit 1; }
+          docker ps -q | xargs -r docker rm -f >/dev/null
 
-      - name: Run task (official eval/run.py)
+      - name: Eval (official eval/run.py)
+        if: env.MODE == 'eval'
         working-directory: ple
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           JUDGE_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai
           JUDGE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          JUDGE_MODEL: ${{ github.event.inputs.judge_model }}
         run: |
-          uv run python eval/run.py ../entry --tasks "${{ matrix.task }}" --trials 1 \
-            --out ../run || echo "eval exit $?"
-          df -h /
+          export JUDGE_MODEL="$(python3 -c 'import json,os; print(json.loads(os.environ["CFG"])["judge_model"])')"
+          set +e
+          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --out ../run > ../eval.log 2>&1
+          echo "eval exit $?"
+          set -e
+          python3 ../harness-repo/scripts/ci_summary.py ../run/results.json | tee ../summary.json
 
-      - name: Collect results (no task data)
-        if: always()
+      - name: Pack (encrypted) and clean images
+        if: always() && env.MODE == 'eval'
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           mkdir -p keep
-          cp run/results.json keep/ 2>/dev/null || true
-          cp -r entry/artifacts keep/artifacts 2>/dev/null || true
-          python3 - <<'EOF' || true
-          import json; r = json.load(open("keep/results.json"))
-          print(json.dumps({k: v for k, v in r.items() if k != "tasks"}, indent=1)[:2000])
-          EOF
-          docker image prune -af || true
+          cp summary.json keep/ 2>/dev/null || true
+          if [ -n "$ARTIFACT_KEY" ] && [ -d run ]; then
+            tar czf - --exclude='run/tasks' run eval.log | \
+              openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out "keep/run.tgz.enc"
+            ls -la keep
+          else
+            echo "ARTIFACT_KEY not set: keeping the numbers-only summary"
+          fi
+          docker system prune -af >/dev/null 2>&1 || true
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.MODE == 'eval'
         with:
-          name: eval-${{ matrix.task }}
+          name: ${{ env.LABEL }}__${{ matrix.task }}
           path: keep/
-          retention-days: 14
+          retention-days: 30

@@ -34,6 +34,7 @@ import os
 import posixpath
 import re
 import sys
+import time
 import types
 from typing import Any
 
@@ -69,6 +70,9 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# PLE: optional client-side pacing for rate-limited (free-tier) endpoints; 0 = off
+MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0") or 0)
+_last_call = [0.0]
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -934,6 +938,10 @@ class Agent:
     Returns:
       The final summary message produced by the agent.
     """
+    cap = float(os.environ.get("PLE_TIME_CAP_SEC", "0") or 0)
+    if cap > 0:  # PLE: dev runs on CI must end well inside the runner's 6 h job limit
+      end = time.monotonic() + cap
+      self.session.deadline = end if self.session.deadline is None else min(self.session.deadline, end)
     mcp = await self.connect_mcp()
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
@@ -1228,6 +1236,11 @@ class Agent:
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
     while True:
+      if MIN_CALL_INTERVAL_SEC:  # PLE: stay under a requests-per-minute limit
+        gap = _last_call[0] + MIN_CALL_INTERVAL_SEC - time.monotonic()
+        if gap > 0:
+          await asyncio.sleep(gap)
+        _last_call[0] = time.monotonic()
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:

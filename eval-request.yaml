@@ -1,0 +1,19 @@
+# Drives .github/workflows/official-eval.yml: pushing a change to this file starts a run.
+# mode: smoke = no model, no data (runner + build + listen check)
+#       eval  = real dev tasks on AI Studio; blocked until repo variable EVAL_ALLOWED=true
+mode: smoke
+label: A001-smoke
+entry_dir: .                    # . = our harness at the repo root; or baselines/custom-openai
+model: gemini-3.8-flash         # AI Studio free tier (dev only; submission stays google-cloud/*)
+judge_model: gemini-3.8-flash
+tasks: nonworld17               # or "wind-diaphragm-shear,lv-cable-sizing"
+max_parallel: 2                 # parallel jobs share one AI Studio rate limit
+time_cap_sec: 3600              # harness self-limit per task (runner job limit is 6 h)
+min_call_interval_sec: 4        # client-side pacing for free-tier RPM
+harness_env:                    # component flags for this run
+  PLE_GATE: "1"
+  PLE_CTRL: "1"
+  PLE_DOCS: "1"
+  PLE_CALC: "1"
+  PLE_CHECKLIST: "1"
+  PLE_VERIFY: "1"
