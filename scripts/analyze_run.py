@@ -108,6 +108,9 @@ def main():
   setup_fail = [(r["task"], (r.get("setup") or {}).get("run_fail"), len((r.get("setup") or {}).get("skipped", [])))
                 for r in recs if (r.get("setup") or {}).get("run_fail") or (r.get("setup") or {}).get("skipped")]
   print("env replay issues (task, RUN failures, skipped lines):", sorted(set(setup_fail)))
+  blind = [(r.get("config"), r["task"]) for r in recs if r.get("inputs_visible") is False]
+  print("BLIND trials (agent could not open input files; scores invalid):", blind or "none")
+  print("slots:", s.get("slots"), "| slot self-test:", s.get("slot_selftest"), "| preflight:", s.get("preflight"))
   print("grader issues:", [(r["task"], r.get("test_exit"), r.get("reward_parse_error"), r.get("grader_failed"))
                            for r in recs if r.get("score") is None or r.get("reward_parse_error")][:20])
 

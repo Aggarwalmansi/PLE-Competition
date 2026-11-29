@@ -131,6 +131,8 @@ async def trial(task: str, grading: str, fam: str, variant: str, hdir: str, venv
   t = time.time()
   rec["setup"] = await asyncio.to_thread(env.setup)
   rec["setup_sec"] = round(time.time() - t, 1)
+  if not DRY:  # R004 ran blind for a night: confirm the agent's view can open nested input files
+    rec["inputs_visible"] = await asyncio.to_thread(inputs_visible, env)
   src = (SRC / hdir).resolve()
   py = kenv.harness_venv(src) if not DRY else Path(sys.executable)
   if not DRY:  # setup may run apt/pip as root; make sure the model server survived
@@ -188,7 +190,52 @@ def make_slots() -> list:
   if not ok:
     state["notes"].append("slot self-test failed: running sequentially")
     return [None]
-  return [Slot(i, kenv.TMP / "slots") for i in range(SLOTS)]
+  slots = [Slot(i, kenv.TMP / "slots") for i in range(SLOTS)]
+  if not nested_probe(slots[0]):
+    state["slot_selftest"] = False
+    state["notes"].append("slot nested-path probe failed: running sequentially")
+    return [None]
+  return slots
+
+
+def nested_probe(slot) -> bool:
+  """R004: proot listed /filesystem but could not open entries inside it, so every agent ran
+  blind while the shallow self-test passed. Probe deep paths the way the agent touches them."""
+  import subprocess
+  slot.reset()
+  deep = slot.host("/filesystem/probe_dir/sub dir/inner")
+  os.makedirs(deep, exist_ok=True)
+  Path(deep, "f.txt").write_text("deep-ok")
+  cmd = ("ls -R /filesystem/probe_dir >/dev/null && cat '/filesystem/probe_dir/sub dir/inner/f.txt' && "
+         "cd /filesystem/probe_dir && test -d 'sub dir' && python3 -c \"print(open('sub dir/inner/f.txt').read())\"")
+  try:
+    p = subprocess.run(slot.argv(cmd, "/filesystem"), capture_output=True, text=True, timeout=60)
+    ok = p.returncode == 0 and p.stdout.count("deep-ok") == 2
+    state["slot_probe"] = (p.stdout + p.stderr)[-300:]
+  except Exception as e:  # noqa: BLE001
+    ok, state["slot_probe"] = False, repr(e)[:300]
+  slot.reset()
+  return ok
+
+
+def inputs_visible(env) -> bool | None:
+  """True if a file under the workdir can be read through the agent's exec path;
+  None if the workdir has no files at all (nothing to check)."""
+  import subprocess
+  host = env.H(env.workdir)
+  files = [os.path.join(r, f) for r, _, fs in os.walk(host) for f in fs][:1]
+  if not files:
+    return None
+  rel = env.workdir.rstrip("/") + files[0][len(host.rstrip("/")):]
+  argv = env.slot.argv(f"head -c 1 {shlex_quote(rel)} >/dev/null", env.workdir)
+  try:
+    return subprocess.run(argv, capture_output=True, timeout=60).returncode == 0
+  except Exception:  # noqa: BLE001
+    return False
+
+
+def shlex_quote(s: str) -> str:
+  return "'" + s.replace("'", "'\\''") + "'"
 
 
 def preflight(configs: list) -> list:
