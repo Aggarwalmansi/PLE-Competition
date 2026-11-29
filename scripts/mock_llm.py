@@ -48,6 +48,9 @@ class H(BaseHTTPRequestHandler):
   def do_POST(self):
     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
     item = next_item(body)
+    if os.environ.get("MOCK_DELAY"):  # simulate a slow model (time-triggered harness logic)
+      import time
+      time.sleep(float(os.environ["MOCK_DELAY"]))
     if "tool" in item:
       msg = {"role": "assistant", "content": None, "tool_calls": [{
           "id": f"call_{STATE['i']}", "type": "function",

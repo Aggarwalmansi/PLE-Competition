@@ -830,6 +830,13 @@ class Agent:
     self.checklist = ""
     self.reviewed = False
     self.verified = False
+    self.total_sec: float | None = None   # PLE: budget at task start
+    self.late_check = False               # PLE: proactive check already injected
+
+  def check_need(self) -> float:
+    """PLE: time one review/verify round needs. R004: a fixed 600 s meant the verifier never
+    ran on 20-min tasks; scale with the budget (15%, at most 600 s)."""
+    return 600.0 if not self.total_sec else min(600.0, 0.15 * self.total_sec)
 
   async def side_call(self, messages: list[dict[str, Any]]) -> str:
     """One tool-free call in a separate context (checklist, verifier)."""
@@ -868,10 +875,14 @@ class Agent:
       budget -= len(t)
     return "\n".join(out)
 
-  async def final_checks(self) -> str | None:
-    """PLE: the message to send back instead of finishing, or None to finish."""
+  async def final_checks(self, proactive: bool = False) -> str | None:
+    """PLE: the message to send back instead of finishing, or None to finish.
+    proactive: time-triggered round; skip the checklist self-review so the independent
+    verifier (which covers the same requirements) runs while there is time to act on it."""
+    if proactive and comp.VERIFY:
+      self.reviewed = True
     left = self.session.time_left()
-    roomy = left is None or left > self.finish_margin + 600
+    roomy = left is None or left > self.finish_margin + self.check_need()
     issues = await self.gate_issues()
     if issues:
       self.gate_rounds += 1
@@ -932,6 +943,7 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    self.total_sec = left
     self.messages = [
         {
             "role": "system",
@@ -966,6 +978,20 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      # PLE: agents that work until the deadline never "try to finish", so the gate/checklist/
+      # verifier never ran for them. Run the final checks once, proactively, when ~30% of the
+      # budget is left (still enough time to act on them).
+      if (not self.late_check and self.total_sec and left is not None and not head
+          and (comp.GATE or comp.CHECKLIST or comp.VERIFY)
+          and left < self.finish_margin + 0.3 * self.total_sec):
+        self.late_check = True
+        feedback = await self.final_checks(proactive=True)
+        if feedback:
+          await self.session.log("PLE proactive final checks injected")
+          self.messages.append({"role": "user", "content": (
+              f"Time check: about {int(left / 60)} minutes left. Make sure every deliverable "
+              "exists in its final form now; refine afterwards.\n" + feedback)})
+          continue
       try:
         reply = await self.complete(head=head)
       except OutOfTime:

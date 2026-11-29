@@ -36,7 +36,7 @@ async def main():
   proc = minieval.start_harness(f"{sys.executable} {{src}}/serve.py", ROOT, 18556, env, flags, log)
   try:
     assert await minieval.wait_port(18556, 30), log.read_text()[-2000:]
-    spec = minieval.TaskSpec(task_id="t", workdir=str(work / "app"), timeout_sec=900,
+    spec = minieval.TaskSpec(task_id="t", workdir=str(work / "app"), timeout_sec=int(os.environ.get("TEST_TIMEOUT", "900")),
                              instruction=f"Write the findings to {target} as markdown.")
     res = await minieval.Evaluator(spec, work / "t.jsonl").run("ws://127.0.0.1:18556")
   finally:
