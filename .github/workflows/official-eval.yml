@@ -6,6 +6,8 @@
 #   - gh workflow run official-eval.yml -f mode=smoke   (inputs override the file)
 #
 # Modes:
+#   check : validates secrets and AI Studio model access, then runs kit check (its own toy smoke
+#           and MCP tasks) with the real model. No competition data reaches the model.
 #   smoke : no model call, no dataset. Checks the runner (CPU/RAM/disk, docker --cpus 4),
 #           kit validate + kit build + kit up (server listens). Safe to run any time.
 #   eval  : real tasks with the AI Studio model. BLOCKED unless the repo variable
@@ -27,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "smoke | eval (empty = value in eval-request.yaml)"
+        description: "smoke | check | eval (empty = value in eval-request.yaml)"
         default: ""
       tasks:
         description: "comma-separated task ids, or nonworld17 (empty = file)"
@@ -123,6 +125,31 @@ jobs:
           for i in $(seq 1 60); do grep -q "ws://" ../up.log && break; sleep 5; done
           grep -o "ws://[^ ]*" ../up.log | head -1 && echo "listen OK" || { tail -30 ../up.log; exit 1; }
           docker ps -q | xargs -r docker rm -f >/dev/null
+
+      - name: Preflight (secrets + model + kit smoke tasks; no competition data to the model)
+        if: env.MODE == 'check'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          CANDIDATES: "gemini-3.8-flash gemini-4-hydrogen gemini-3.5-flash-lite gemma-4-26b-a4b-it"
+        run: |
+          set +e
+          uv run --no-project --with huggingface_hub python harness-repo/scripts/ci_check.py
+          echo "preflight exit $?"
+          mkdir -p keep
+          echo roundtrip-ok | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out keep/probe.enc
+          cd ple
+          uv run python -m kit check ../entry > ../check.log 2>&1
+          echo "kit check exit $?"
+          grep -v -i "key" ../check.log | grep -v DEP0169 | tail -60 | cut -c1-300
+
+      - uses: actions/upload-artifact@v4
+        if: env.MODE == 'check'
+        with:
+          name: check-probe
+          path: keep/probe.enc
+          retention-days: 3
 
       - name: Eval (official eval/run.py)
         if: env.MODE == 'eval'

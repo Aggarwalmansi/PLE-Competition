@@ -22,16 +22,16 @@ def main(path: str) -> None:
     if os.environ.get(f"IN_{k.upper()}"):
       req[k] = os.environ[f"IN_{k.upper()}"]
   mode = str(req["mode"]).strip()
-  if mode not in ("smoke", "eval"):
-    sys.exit(f"mode must be smoke or eval, got {mode!r}")
+  if mode not in ("smoke", "check", "eval"):
+    sys.exit(f"mode must be smoke, check or eval, got {mode!r}")
   if mode == "eval" and os.environ.get("EVAL_ALLOWED", "").lower() != "true":
     sys.exit("eval mode is blocked: set the repo variable EVAL_ALLOWED=true "
              "(gh variable set EVAL_ALLOWED --body true) once free-tier data use is confirmed")
   tasks = req["tasks"]
   if isinstance(tasks, str):
     tasks = NONWORLD17 if tasks.strip() == "nonworld17" else [t.strip() for t in tasks.split(",") if t.strip()]
-  if mode == "smoke":
-    tasks = ["smoke"]
+  if mode in ("smoke", "check"):
+    tasks = [mode]
   bad = [t for t in tasks if not t.replace("-", "").isalnum()]
   if bad:
     sys.exit(f"bad task ids: {bad}")
