@@ -994,6 +994,11 @@ class Agent:
           and left < self.finish_margin + 0.3 * self.total_sec):
         self.late_check = True
         feedback = await self.final_checks(proactive=True)
+        if not feedback and not self.written:
+          # R005: no target paths found and nothing written -> this round stayed silent
+          feedback = ("No deliverable file has been written yet. Write the required outputs now, "
+                      "at the paths and formats the task states (a complete first version beats "
+                      "further analysis), or, if the answer is the final message, draft it now.")
         if feedback:
           await self.session.log("PLE proactive final checks injected")
           self.messages.append({"role": "user", "content": (
